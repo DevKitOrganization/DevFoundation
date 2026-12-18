@@ -646,7 +646,53 @@ struct LiveQueryTests: RandomValueGenerating {
 
     // MARK: - Observation
 
-    @MainActor @Test
+    @Test
+    mutating func resultsAndLastErrorChangeOnMainActorByDefault() async throws {
+        // set up the test by creating a live query with the default isolation
+        let resultUpdatesProducer = StreamResultUpdatesProducer()
+        resultUpdatesProducer.schedulingStrategyStub = Stub(defaultReturnValue: .passthrough)
+        resultUpdatesProducer.canonicalQueryFragmentStub = Stub(defaultReturnValue: randomAlphanumericString())
+
+        let (resultUpdates, resultUpdatesContinuation) = AsyncThrowingStream<[String], any Error>.makeStream()
+        resultUpdatesProducer.resultUpdatesStub = Stub(defaultReturnValue: resultUpdates)
+
+        let liveQuery = LiveQuery(resultUpdatesProducer: resultUpdatesProducer)
+        liveQuery.queryFragment = randomAlphanumericString()
+
+        // exercise the test by producing results, noting whether observers are notified on the main thread
+        let (changeStream, changeSignaler) = AsyncStream<Bool>.makeStream()
+        withObservationTracking {
+            _ = liveQuery.results
+        } onChange: {
+            changeSignaler.yield(Thread.isMainThread)
+        }
+
+        resultUpdatesContinuation.yield([randomAlphanumericString()])
+
+        // expect the results changed on the main actor
+        #expect(await changeStream.first { @Sendable _ in true } == true)
+
+        // exercise the test by producing an error, noting whether observers are notified on the main thread
+        withObservationTracking {
+            _ = liveQuery.lastError
+        } onChange: {
+            changeSignaler.yield(Thread.isMainThread)
+        }
+
+        resultUpdatesContinuation.finish(throwing: randomError())
+
+        // expect the last error changed on the main actor
+        #expect(await changeStream.first { @Sendable _ in true } == true)
+    }
+
+
+    // This stress test reproduces the bug in which a main-actor observer missed a live query’s final results
+    // because the live query changed them off the main actor. It runs thousands of trials through the main actor
+    // and treats an observer that hasn’t seen the final results within a second as a miss, so it’s slow on CI
+    // runners and simulators, where it also slows other tests, and it can fail there just because a trial is slow.
+    // resultsAndLastErrorChangeOnMainActorByDefault() covers the fix deterministically. Remove the disabled trait
+    // to run this test by hand, for example after changing how LiveQuery updates its state.
+    @MainActor @Test(.disabled("Slow and timing-dependent stress test; run by hand as needed"))
     mutating func mainActorObserversSeeFinalResultsWhenResultsArriveQuickly() async throws {
         // exercise the test by producing several results quickly many times, waiting for an observer on the main
         // actor to see the final results each time
