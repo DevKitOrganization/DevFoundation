@@ -659,7 +659,8 @@ struct LiveQueryTests: RandomValueGenerating {
         let liveQuery = LiveQuery(resultUpdatesProducer: resultUpdatesProducer)
         liveQuery.queryFragment = randomAlphanumericString()
 
-        // exercise the test by producing results, noting whether observers are notified on the main thread
+        // exercise the test by producing results, noting whether observers are notified on the main actor. The main
+        // actor always runs on the main thread, and checking the thread doesn’t crash when the answer is no
         let (changeStream, changeSignaler) = AsyncStream<Bool>.makeStream()
         withObservationTracking {
             _ = liveQuery.results
@@ -672,7 +673,7 @@ struct LiveQueryTests: RandomValueGenerating {
         // expect the results changed on the main actor
         #expect(await changeStream.first { @Sendable _ in true } == true)
 
-        // exercise the test by producing an error, noting whether observers are notified on the main thread
+        // exercise the test by producing an error, noting whether observers are notified on the main actor
         withObservationTracking {
             _ = liveQuery.lastError
         } onChange: {

@@ -88,7 +88,7 @@ import Synchronization
 ///
 /// ## Thread Safety
 ///
-/// `LiveQuery` is fully thread-safe and `Sendable`. All properties can be read from any thread.
+/// `LiveQuery` is fully thread-safe and `Sendable`. All properties can be read from any isolation domain.
 ///
 /// Each `LiveQuery` has an isolation actor on which it changes its results and last error. This is the main actor
 /// unless you specify another one when you create the live query. The live query produces results off its isolation
