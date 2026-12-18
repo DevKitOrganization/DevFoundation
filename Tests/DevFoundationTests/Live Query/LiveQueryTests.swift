@@ -642,6 +642,145 @@ struct LiveQueryTests: RandomValueGenerating {
         let wasCancelled = await cancellationStream.first { @Sendable _ in true }
         #expect(wasCancelled == true)
     }
+
+
+    // MARK: - Observation
+
+    @Test
+    mutating func resultsAndLastErrorChangeOnMainActorByDefault() async throws {
+        // set up the test by creating a live query with the default isolation
+        let resultUpdatesProducer = StreamResultUpdatesProducer()
+        resultUpdatesProducer.schedulingStrategyStub = Stub(defaultReturnValue: .passthrough)
+        resultUpdatesProducer.canonicalQueryFragmentStub = Stub(defaultReturnValue: randomAlphanumericString())
+
+        let (resultUpdates, resultUpdatesContinuation) = AsyncThrowingStream<[String], any Error>.makeStream()
+        resultUpdatesProducer.resultUpdatesStub = Stub(defaultReturnValue: resultUpdates)
+
+        let liveQuery = LiveQuery(resultUpdatesProducer: resultUpdatesProducer)
+        liveQuery.queryFragment = randomAlphanumericString()
+
+        // exercise the test by producing results, noting whether observers are notified on the main actor. The main
+        // actor always runs on the main thread, and checking the thread doesn’t crash when the answer is no
+        let (changeStream, changeSignaler) = AsyncStream<Bool>.makeStream()
+        withObservationTracking {
+            _ = liveQuery.results
+        } onChange: {
+            changeSignaler.yield(Thread.isMainThread)
+        }
+
+        resultUpdatesContinuation.yield([randomAlphanumericString()])
+
+        // expect the results changed on the main actor
+        #expect(await changeStream.first { @Sendable _ in true } == true)
+
+        // exercise the test by producing an error, noting whether observers are notified on the main actor
+        withObservationTracking {
+            _ = liveQuery.lastError
+        } onChange: {
+            changeSignaler.yield(Thread.isMainThread)
+        }
+
+        resultUpdatesContinuation.finish(throwing: randomError())
+
+        // expect the last error changed on the main actor
+        #expect(await changeStream.first { @Sendable _ in true } == true)
+    }
+
+
+    // This stress test reproduces the bug in which a main-actor observer missed a live query’s final results
+    // because the live query changed them off the main actor. It runs thousands of trials through the main actor
+    // and treats an observer that hasn’t seen the final results within a second as a miss, so it’s slow on CI
+    // runners and simulators, where it also slows other tests, and it can fail there just because a trial is slow.
+    // resultsAndLastErrorChangeOnMainActorByDefault() covers the fix deterministically. Remove the disabled trait
+    // to run this test by hand, for example after changing how LiveQuery updates its state.
+    @MainActor @Test(.disabled("Slow and timing-dependent stress test; run by hand as needed"))
+    mutating func mainActorObserversSeeFinalResultsWhenResultsArriveQuickly() async throws {
+        // exercise the test by producing several results quickly many times, waiting for an observer on the main
+        // actor to see the final results each time
+        var missedTrialCount = 0
+        for _ in 0 ..< 2000 {
+            let resultUpdatesProducer = StreamResultUpdatesProducer()
+            resultUpdatesProducer.schedulingStrategyStub = Stub(defaultReturnValue: .passthrough)
+            resultUpdatesProducer.canonicalQueryFragmentStub = Stub(defaultReturnValue: randomAlphanumericString())
+
+            let (resultUpdates, resultUpdatesContinuation) = AsyncThrowingStream<[String], any Error>.makeStream()
+            resultUpdatesProducer.resultUpdatesStub = Stub(defaultReturnValue: resultUpdates)
+
+            let liveQuery = LiveQuery(resultUpdatesProducer: resultUpdatesProducer)
+            liveQuery.queryFragment = randomAlphanumericString()
+
+            let allResults = Array(count: randomInt(in: 2 ... 4)) { [randomAlphanumericString()] }
+            let finalResults = allResults.last
+            let observingTask = Task { @MainActor in
+                for await results in Observations({ liveQuery.results }) where results == finalResults {
+                    return true
+                }
+
+                return false
+            }
+
+            await Task.yield()
+            for results in allResults {
+                resultUpdatesContinuation.yield(results)
+            }
+
+            // give up on the observer if it hasn’t seen the final results in a second
+            let timeoutTask = Task {
+                try await Task.sleep(for: .seconds(1))
+                observingTask.cancel()
+            }
+
+            if await !observingTask.value {
+                missedTrialCount += 1
+            }
+
+            timeoutTask.cancel()
+        }
+
+        // expect the observer saw the final results every time
+        #expect(missedTrialCount == 0)
+    }
+
+
+    @Test
+    mutating func resultsAndLastErrorChangeOnIsolationActor() async throws {
+        // set up the test by creating a live query isolated to an actor that runs on a known queue
+        let resultUpdatesProducer = StreamResultUpdatesProducer()
+        resultUpdatesProducer.schedulingStrategyStub = Stub(defaultReturnValue: .passthrough)
+        resultUpdatesProducer.canonicalQueryFragmentStub = Stub(defaultReturnValue: randomAlphanumericString())
+
+        let (resultUpdates, resultUpdatesContinuation) = AsyncThrowingStream<[String], any Error>.makeStream()
+        resultUpdatesProducer.resultUpdatesStub = Stub(defaultReturnValue: resultUpdates)
+
+        let isolation = QueueActor()
+        let liveQuery = LiveQuery(resultUpdatesProducer: resultUpdatesProducer, isolation: isolation)
+        liveQuery.queryFragment = randomAlphanumericString()
+
+        // exercise the test by producing results, noting whether observers are notified on the actor
+        let (changeStream, changeSignaler) = AsyncStream<Bool>.makeStream()
+        withObservationTracking {
+            _ = liveQuery.results
+        } onChange: {
+            changeSignaler.yield(isolation.isRunning)
+        }
+
+        resultUpdatesContinuation.yield([randomAlphanumericString()])
+
+        // expect the results changed on the actor
+        #expect(await changeStream.first { @Sendable _ in true } == true)
+
+        // exercise the test by producing an error, noting whether observers are notified on the actor
+        withObservationTracking {
+            _ = liveQuery.lastError
+        } onChange: {
+            changeSignaler.yield(isolation.isRunning)
+        }
+
+        resultUpdatesContinuation.finish(throwing: randomError())
+
+        // expect the last error changed on the actor
+        #expect(await changeStream.first { @Sendable _ in true } == true)
+    }
 }
 
 
@@ -672,5 +811,33 @@ private final class CallCounter: Sendable {
 
             return count
         }
+    }
+}
+
+
+/// An actor that runs on a dispatch queue, which lets tests check whether code is running on it.
+private actor QueueActor {
+    /// The key used to mark the actor’s queue.
+    private static let queueKey = DispatchSpecificKey<Bool>()
+
+    /// The queue on which the actor runs.
+    private let queue: DispatchSerialQueue
+
+
+    /// Creates a new queue actor.
+    init() {
+        queue = DispatchSerialQueue(label: "QueueActor")
+        queue.setSpecific(key: Self.queueKey, value: true)
+    }
+
+
+    nonisolated var unownedExecutor: UnownedSerialExecutor {
+        return queue.asUnownedSerialExecutor()
+    }
+
+
+    /// Whether the current code is running on the actor’s queue.
+    nonisolated var isRunning: Bool {
+        return DispatchQueue.getSpecific(key: Self.queueKey) == true
     }
 }
