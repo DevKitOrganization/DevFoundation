@@ -88,8 +88,16 @@ import Synchronization
 ///
 /// ## Thread Safety
 ///
-/// `LiveQuery` is fully thread-safe and `Sendable`. All properties can be accessed from any thread, though
-/// observation notifications follow the standard Observation framework behavior.
+/// `LiveQuery` is fully thread-safe and `Sendable`. All properties can be read from any thread.
+///
+/// Each `LiveQuery` has an isolation actor on which it changes its results and last error. This is the main actor
+/// unless you specify another one when you create the live query. The live query produces results off its isolation
+/// actor and only switches to it to change ``results`` and ``lastError``.
+///
+/// Code that tracks a property’s changes with the Observation framework, like a SwiftUI view or an `Observations`
+/// sequence, only reliably sees every change when the property changes on the actor that the code runs on. If you
+/// track changes to ``results`` and ``lastError`` from an actor other than the main actor, specify that actor as the
+/// live query’s isolation actor. Similarly, set ``queryFragment`` on the actor that tracks its changes.
 ///
 ///
 /// ## Performance
@@ -132,15 +140,26 @@ public final class LiveQuery<Results>: Sendable where Results: Sendable {
     /// The producer used to generate result updates.
     private let resultUpdatesProducer: any LiveQueryResultUpdatesProducer<Results>
 
+    /// The actor on which the query changes its results and last error.
+    private let isolation: any Actor
+
 
     /// Creates a live query with the specified result updates producer.
     ///
     /// Each time the query fragment changes, the live query iterates the result updates for the new query fragment,
     /// updating ``results`` with each value. It cancels its iteration of the previous query fragment’s result updates.
     ///
-    /// - Parameter resultUpdatesProducer: The producer used to generate result updates.
-    public init(resultUpdatesProducer: some LiveQueryResultUpdatesProducer<Results>) {
+    /// - Parameters:
+    ///   - resultUpdatesProducer: The producer used to generate result updates.
+    ///   - isolation: The actor on which the query changes ``results`` and ``lastError``. Code that tracks changes to
+    ///     these properties with the Observation framework, like a SwiftUI view or an `Observations` sequence, only
+    ///     reliably sees every change when it runs on this actor. The main actor by default.
+    public init(
+        resultUpdatesProducer: some LiveQueryResultUpdatesProducer<Results>,
+        isolation: any Actor = MainActor.shared,
+    ) {
         self.resultUpdatesProducer = resultUpdatesProducer
+        self.isolation = isolation
 
         let (queryFragmentStream, queryFragmentContinuation) = AsyncStream<String>.makeStream()
         self.queryFragmentContinuation = queryFragmentContinuation
@@ -165,9 +184,16 @@ public final class LiveQuery<Results>: Sendable where Results: Sendable {
     /// Each time the query fragment changes, the live query produces results for the new query fragment. If results for
     /// the previous query fragment are still being produced, the live query cancels their production and discards them.
     ///
-    /// - Parameter resultsProducer: The producer used to generate results.
-    public convenience init(resultsProducer: some LiveQueryResultsProducer<Results>) {
-        self.init(resultUpdatesProducer: resultsProducer)
+    /// - Parameters:
+    ///   - resultsProducer: The producer used to generate results.
+    ///   - isolation: The actor on which the query changes ``results`` and ``lastError``. Code that tracks changes to
+    ///     these properties with the Observation framework, like a SwiftUI view or an `Observations` sequence, only
+    ///     reliably sees every change when it runs on this actor. The main actor by default.
+    public convenience init(
+        resultsProducer: some LiveQueryResultsProducer<Results>,
+        isolation: any Actor = MainActor.shared,
+    ) {
+        self.init(resultUpdatesProducer: resultsProducer, isolation: isolation)
     }
 
 
@@ -238,10 +264,16 @@ public final class LiveQuery<Results>: Sendable where Results: Sendable {
                             return
                         }
 
-                        update(results: results, generation: generation)
+                        // Change state on the isolation actor so that its observers see every change
+                        await update(results: results, generation: generation, isolation: isolation)
                     }
                 } catch {
-                    self?.update(error: error, generation: generation)
+                    guard let self else {
+                        return
+                    }
+
+                    // Change state on the isolation actor so that its observers see every change
+                    await update(error: error, generation: generation, isolation: isolation)
                 }
             }
         }
@@ -253,7 +285,9 @@ public final class LiveQuery<Results>: Sendable where Results: Sendable {
     /// - Parameters:
     ///   - results: The new results.
     ///   - generation: The generation of the result updates that produced the results.
-    private func update(results: Results, generation: UInt64) {
+    ///   - isolation: The actor on which to make the change. This is always the query’s isolation actor. It’s a
+    ///     parameter because an `isolated` parameter is how a function runs on an actor chosen at runtime.
+    private func update(results: Results, generation: UInt64, isolation: isolated any Actor) {
         // Check the generation before notifying observers so that rejected writes don’t cause spurious notifications.
         // We check again when writing, because the generation can change in between.
         guard isCurrent(generation) else {
@@ -280,7 +314,8 @@ public final class LiveQuery<Results>: Sendable where Results: Sendable {
     /// - Parameters:
     ///   - error: The error that occurred.
     ///   - generation: The generation of the result updates that produced the error.
-    private func update(error: any Error, generation: UInt64) {
+    ///   - isolation: The actor on which to make the change. This is always the query’s isolation actor.
+    private func update(error: any Error, generation: UInt64, isolation: isolated any Actor) {
         guard isCurrent(generation) else {
             return
         }

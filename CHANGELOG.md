@@ -1,6 +1,19 @@
 # DevFoundation Changelog
 
 
+## 1.13.0: December 18, 2026
+
+This release fixes a bug in which observers of a `LiveQuery`’s `results` or `lastError` could miss
+the latest value. A live query changed these properties on whatever thread produced the results,
+and an observer on another actor, like an `Observations` sequence on the main actor, sometimes
+never saw the final change.
+
+A live query now changes `results` and `lastError` on its isolation actor, which is the main actor
+by default. Results are still produced off that actor. To observe these properties from a different
+actor, pass it as the new `isolation` parameter of `LiveQuery.init(resultsProducer:isolation:)` or
+`LiveQuery.init(resultUpdatesProducer:isolation:)`.
+
+
 ## 1.12.0: November 24, 2026
 
 This release requires Swift 6.4 (Xcode 27) to build. It also enables Swift’s
